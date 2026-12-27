@@ -1,12 +1,13 @@
 // Service worker: makes the app installable and usable offline.
 // Strategy: try the network first (so updates show up right away), fall back to the cache when offline.
-const CACHE = 'mealtracker-v1';
+const CACHE = 'mealtracker-v2'; // caches app files only; your data is in localStorage and is never touched here
 const ASSETS = [
   './',
   'index.html',
-  'css/styles.css',
-  'js/app.js',
-  'js/foods.js',
+  'css/styles.css?v=2',
+  'js/app.js?v=2',
+  'js/foods.js?v=2',
+  'data/foods.json?v=1',
   'vendor/chart.umd.js',
   'vendor/chartjs-adapter-date-fns.bundle.min.js',
   'manifest.webmanifest',
@@ -16,7 +17,7 @@ const ASSETS = [
 ];
 
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(ASSETS)).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(ASSETS.map((u) => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', (e) => {
@@ -32,6 +33,11 @@ self.addEventListener('fetch', (e) => {
   if (req.method !== 'GET' || new URL(req.url).origin !== location.origin) return;
   e.respondWith((async () => {
     const cache = await caches.open(CACHE);
+    // the food list is large and versioned by its URL: serve it straight from the cache
+    if (req.url.includes('/data/')) {
+      const hit = await cache.match(req);
+      if (hit) return hit;
+    }
     try {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 3500);

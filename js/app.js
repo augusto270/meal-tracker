@@ -18,10 +18,20 @@
   const GOAL_RATES = [-1, -0.75, -0.5, -0.25, 0, 0.25, 0.5]; // kg per week
   const CATS = ['Protein', 'Dairy', 'Grains & Starches', 'Fruits', 'Vegetables', 'Beans & Nuts',
     'Fats & Sauces', 'Drinks', 'Meals & Fast Food', 'Snacks & Sweets'];
-  const BASE_FOODS = (window.FOOD_DB || []).map(([n, cat, u, k, p, c, f]) => ({ n, cat, u, k, p, c, f }));
+  const BASE_FOODS = (window.FOOD_DB || []).map(([n, cat, u, k, p, c, f]) => ({ n, cat, u, k, p, c, f, src: 'common' }));
+  const FOODS_URL = 'data/foods.json?v=1'; // large USDA list, built by tools/build-foods.js
 
   // =====================================================================
   // State & persistence
+  // ---------------------------------------------------------------------
+  // BACKUP FORMAT - DO NOT CHANGE. Backup files are exactly this object, so
+  // every version of the app must keep reading and writing the same shape:
+  //   profile:     { units, sex, age, heightCm, activity, goalRate, goalWeightKg, manualTarget } | null
+  //   weights:     { 'YYYY-MM-DD': kg }
+  //   days:        { 'YYYY-MM-DD': [{ id, meal, n, u, q, k, p, c, f }] }   k/p/c/f are per 1 unit "u"
+  //   customFoods: [{ n, u, k, p, c, f }]
+  //   recent:      ['name|unit']
+  // Check with: node tools/test-backup.js
   // =====================================================================
   function defaultState() {
     return { profile: null, weights: {}, days: {}, customFoods: [], recent: [] };
@@ -60,6 +70,9 @@
     return String(Math.round(q * 100) / 100);
   }
 
+  // "2 × square", also when the portion was saved as "1 square"
+  const amount = (q, u) => `${fmtQ(q)} × ${u.replace(/^1 (?=[a-z])/i, '')}`;
+
   const pad = (n) => String(n).padStart(2, '0');
   const ymd = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
   const parseYmd = (s) => { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d); };
@@ -69,14 +82,21 @@
   const fmtDate = (s, o) => parseYmd(s).toLocaleDateString(undefined, o || { weekday: 'short', month: 'short', day: 'numeric' });
 
   let toastTimer;
-  function toast(msg) {
+  function toast(msg, undo) {
     const t = $('#toast');
     const host = document.querySelector('dialog[open]') || document.body;
     if (t.parentElement !== host) host.appendChild(t);
     t.textContent = msg;
+    if (undo) {
+      const b = document.createElement('button');
+      b.type = 'button'; b.textContent = 'Undo';
+      b.addEventListener('click', () => { t.classList.remove('show'); undo(); });
+      t.appendChild(b);
+    }
+    t.classList.toggle('action', !!undo);
     t.classList.add('show');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => t.classList.remove('show'), 2200);
+    toastTimer = setTimeout(() => t.classList.remove('show'), undo ? 4500 : 2200);
   }
 
   // Units (weights are always stored in kg)
@@ -162,7 +182,54 @@
     }, { k: 0, p: 0, c: 0, f: 0 });
   }
   const foodKey = (f) => `${f.n}|${f.u}`;
-  const allFoods = () => BASE_FOODS.concat(state.customFoods.map((x) => Object.assign({}, x, { cat: 'My foods', custom: true })));
+  const myFoods = () => state.customFoods.map((x) => Object.assign({}, x, { cat: 'My foods', custom: true, src: 'mine' }));
+
+  // ---------- large food list (USDA) ----------
+  let usdaFoods = [];
+  const usdaByName = new Map();
+  const r1 = (n) => Math.round(n * 10) / 10;
+  // values for one portion of a per-100 g food
+  function atPortion(food, [u, g]) {
+    const [k, p, c, f] = food.per;
+    return { n: food.n, u, k: Math.round((k * g) / 100), p: r1((p * g) / 100), c: r1((c * g) / 100), f: r1((f * g) / 100) };
+  }
+  async function loadFoods() {
+    try {
+      const d = await (await fetch(FOODS_URL)).json();
+      usdaFoods = d.foods.map(([n, ci, k, p, c, f, flat], i) => {
+        const ports = [];
+        for (let j = 0; j < flat.length; j += 2) ports.push([flat[j], flat[j + 1]]);
+        ports.push(['100 g', 100]);
+        const food = { n, cat: d.cats[ci], per: [k, p, c, f], ports, src: 'usda', rank: i };
+        return Object.assign(food, atPortion(food, ports[0]));
+      });
+      usdaFoods.forEach((f) => usdaByName.set(f.n, f));
+      if (dlg.open && $('#portion').classList.contains('hidden')) renderResults();
+    } catch (e) { /* offline before the first full load: the common foods still work */ }
+  }
+  // every portion this food can be logged in; the first element is always valid
+  function unitsFor(food) {
+    const db = food.per ? food : usdaByName.get(food.n);
+    if (!db || !db.ports.some(([u]) => u === food.u)) return [food];
+    return db.ports.map((pt) => atPortion(db, pt));
+  }
+
+  // ---------- foods from your own log, most used first ----------
+  function eatenOften() {
+    const map = new Map(), now = today();
+    for (const [d, items] of Object.entries(state.days)) {
+      const age = daysBetween(d, now), w = age <= 7 ? 3 : age <= 30 ? 2 : 1;
+      for (const i of items) {
+        const key = foodKey(i);
+        const e = map.get(key) || { score: 0, last: '' };
+        e.score += w;
+        if (d >= e.last) { e.last = d; e.item = i; }
+        map.set(key, e);
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => b.score - a.score || (a.last < b.last ? 1 : -1))
+      .map(({ item, score }) => ({ n: item.n, u: item.u, k: item.k, p: item.p, c: item.c, f: item.f, lastQ: item.q, score, src: 'log' }));
+  }
 
   function bumpRecent(food) {
     const key = foodKey(food);
@@ -177,7 +244,7 @@
 
   function showTab(tab) {
     curTab = tab;
-    $$('.tabs button').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+    $$('.tabs [data-tab]').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
     $$('.tab').forEach((s) => s.classList.toggle('active', s.id === 'tab-' + tab));
     renderTab();
     window.scrollTo({ top: 0 });
@@ -211,9 +278,26 @@
     $('#todayBtn').classList.toggle('hidden', isToday);
     $('#setupBanner').classList.toggle('hidden', !!state.profile);
     renderBackupNudge();
+    renderWeek();
     renderSummary();
     renderQuickWeight();
     renderMeals();
+  }
+
+  // 7-day strip: tap a day to open it, the ring shows how much of the target was eaten
+  function renderWeek() {
+    const end = addDays(today(), -7 * Math.floor(daysBetween(curDate, today()) / 7));
+    let html = '';
+    for (let i = 6; i >= 0; i--) {
+      const d = addDays(end, -i), T = calcTargets(d), k = totals(dayItems(d)).k;
+      const pct = T && k ? Math.min(100, Math.round((k / T.kcal) * 100)) : 0;
+      const over = T && k > T.kcal * 1.05;
+      html += `<button type="button" data-day="${d}" class="${d === curDate ? 'active' : ''}${over ? ' over' : ''}"
+        aria-label="${fmtDate(d)}${k ? ', ' + fmtK(k) + ' kcal' : ''}" ${d === curDate ? 'aria-current="date"' : ''}>
+        <small>${fmtDate(d, { weekday: 'short' }).slice(0, 3)}</small>
+        <span class="day-ring" style="--pct:${pct}"><b>${parseYmd(d).getDate()}</b></span></button>`;
+    }
+    $('#week').innerHTML = html;
   }
 
   function renderSummary() {
@@ -233,15 +317,12 @@
     $('#ringLabel').textContent = target ? (over ? 'kcal over' : 'kcal left') : 'kcal eaten';
     $('#sTarget').textContent = target ? fmtK(target) : '—';
     $('#sEaten').textContent = fmtK(t.k);
-    $('#sRemLabel').textContent = over ? 'Over by' : 'Remaining';
-    $('#sRem').textContent = target ? fmtK(Math.abs(target - t.k)) : '—';
-    $('#sRem').classList.toggle('over', !!over);
 
     const rows = [['Protein', t.p, T && T.protein, 'var(--p)'], ['Carbs', t.c, T && T.carbs, 'var(--c)'], ['Fat', t.f, T && T.fat, 'var(--f)']];
     $('#macros').innerHTML = rows.map(([label, val, goal, color]) => {
       const w = goal ? Math.min(100, (val / goal) * 100) : 0;
       return `<div class="macro"><div class="name">${label}</div>
-        <div class="val">${Math.round(val)}${goal ? ` <span>/ ${goal} g</span>` : ' g'}</div>
+        <div class="val">${Math.round(val)}${goal ? `<span> / ${goal} g</span>` : '<span> g</span>'}</div>
         <div class="bar"><div style="width:${w}%;background:${color}"></div></div></div>`;
     }).join('');
   }
@@ -262,6 +343,30 @@
     $('#qwInfo').textContent = info;
   }
 
+  const MEAL_ICONS = {
+    breakfast: '<path d="M12 3v4M5 10l-1.8-1.8M19 10l1.8-1.8M2 17h20M6 17a6 6 0 0 1 12 0M7 21h10"/>',
+    lunch: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.4 1.4M17.6 17.6L19 19M19 5l-1.4 1.4M6.4 17.6L5 19"/>',
+    dinner: '<path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a7 7 0 0 0 10.5 10.5z"/>',
+    snacks: '<path d="M12 7c-2-2-7-1.500-7 4.500C5 16.500 8 21 10 21c1 0 1.300-.5 2-.5s1 .5 2 .5c2 0 5-4.500 5-9.500C19 5.500 14 5 12 7zM12 7c0-2 1-4 3-4"/>'
+  };
+  // the last time this meal was logged in the week before the open day
+  function lastMeal(meal) {
+    for (let i = 1; i <= 7; i++) {
+      const d = addDays(curDate, -i), its = dayItems(d).filter((x) => x.meal === meal);
+      if (its.length) return { d, its };
+    }
+    return null;
+  }
+  function repeatButton(meal) {
+    const m = lastMeal(meal);
+    if (!m) return '<div class="meal-empty">Nothing logged yet</div>';
+    const when = m.d === addDays(today(), -1) ? 'yesterday' : fmtDate(m.d, { weekday: 'long' });
+    return `<button type="button" class="repeat" data-repeat="${meal}">
+      <svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 0 1 14-5.300L20 9M20 4v5h-5M20 12a8 8 0 0 1-14 5.300L4 15M4 20v-5h5"/></svg>
+      <span><b>Repeat ${when}</b><small>${esc(m.its.map((i) => i.n).join(', '))}</small></span>
+      <em>${fmtK(totals(m.its).k)} kcal</em></button>`;
+  }
+
   function renderMeals() {
     const items = dayItems(curDate);
     $('#meals').innerHTML = MEALS.map(([id, label]) => {
@@ -272,12 +377,12 @@
           <li>
             <div class="e-main" data-edit="${i.id}" role="button" tabindex="0" title="Tap to change the amount">
               <div class="e-name">${esc(i.n)}</div>
-              <div class="e-sub">${fmtQ(i.q)} × ${esc(i.u)}</div></div>
+              <div class="e-sub">${esc(amount(i.q, i.u))}</div></div>
             <div class="e-k">${fmtK(i.k * i.q)}</div>
             <button class="e-btn del" data-del="${i.id}" aria-label="Remove ${esc(i.n)}"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
           </li>`).join('') + '</ul>'
-        : '<div class="meal-empty">Nothing logged yet</div>';
-      return `<div class="card meal"><div class="meal-head"><h3>${label}</h3>
+        : repeatButton(id);
+      return `<div class="card meal"><div class="meal-head"><span class="meal-icon ${id}"><svg viewBox="0 0 24 24">${MEAL_ICONS[id]}</svg></span><h3>${label}</h3>
         <span class="meal-k">${its.length ? `<b>${fmtK(t.k)}</b> kcal` : ''}</span>
         <button class="add-btn" data-add="${id}" aria-label="Add food to ${label}"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button></div>${list}</div>`;
     }).join('');
@@ -308,7 +413,9 @@
 
   function openAdd(meal) {
     addMeal = meal || defaultMealForNow();
+    dlg.classList.remove('editing');
     $('#addMeal').value = addMeal;
+    renderAdded();
     $('#addTitle').firstChild.textContent = 'Add to ';
     $('#addMeal').disabled = false;
     $('#addModes').classList.remove('hidden');
@@ -329,51 +436,104 @@
   }
 
   function renderChips() {
+    if (curCat === 'My foods' && !state.customFoods.length) curCat = 'All';
     const cats = ['All'].concat(state.customFoods.length ? ['My foods'] : [], CATS);
     $('#catChips').innerHTML = cats.map((c) => `<button type="button" data-cat="${esc(c)}" class="${c === curCat ? 'active' : ''}">${esc(c)}</button>`).join('');
   }
 
-  function searchFoods(q) {
-    const toks = q.toLowerCase().split(/\s+/).filter(Boolean);
-    let list = allFoods();
-    if (curCat !== 'All') list = list.filter((f) => f.cat === curCat);
-    if (toks.length) {
-      list = list.filter((f) => { const h = (f.n + ' ' + f.cat).toLowerCase(); return toks.every((t) => h.includes(t)); });
-      const score = (f) => { const n = f.n.toLowerCase(); return n.startsWith(toks[0]) ? 2 : new RegExp('\\b' + toks[0].replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).test(n) ? 1 : 0; };
-      list.sort((a, b) => score(b) - score(a));
+  // ---------- search ----------
+  const PAGE = 60;
+  let shown = [];          // foods currently listed, by row index
+  let shownLimit = PAGE;
+  const norm = (s) => ' ' + s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/['’]/g, '').replace(/[^a-z0-9%]+/g, ' ').trim() + ' ';
+  const textOf = (f) => f.s || (f.s = norm(f.n));
+  const ALT = {
+    soda: ['soda', 'soft drink'], coke: ['coke', 'soda regular', 'soda diet', 'soft drink cola'], oreo: ['oreo', 'cookie chocolate sandwich'], yoghurt: ['yogurt'], mince: ['ground'], prawn: ['shrimp'], aubergine: ['eggplant'],
+    courgette: ['zucchini'], crisp: ['crisp', 'chips'], porridge: ['oatmeal', 'porridge'], steak: ['steak'], fries: ['fries', 'french fried'], burger: ['burger', 'hamburger', 'cheeseburger']
+  };
+  const stem = (t) => (t.length > 5 && t.endsWith('ies') ? t.slice(0, -3) : t.length > 3 && t.endsWith('s') && !t.endsWith('ss') ? t.slice(0, -1) : t);
+  function tokenAlts(t) { const s = stem(t); return ALT[t] || ALT[s] || [s]; }
+
+  function searchFoods(q, often) {
+    const words = norm(q).trim().split(' ').filter(Boolean);
+    const inCat = (f) => curCat === 'All' || f.cat === curCat;
+    if (!words.length) return { list: (curCat === 'My foods' ? [] : BASE_FOODS).concat(myFoods(), usdaFoods).filter(inCat), exact: true };
+    const toks = words.map(tokenAlts);
+    const seen = new Set(), pool = [];
+    // your own foods first, so their last amount is remembered; the same food is never listed twice
+    for (const f of (curCat === 'All' ? often : []).concat(myFoods(), BASE_FOODS, usdaFoods)) {
+      if (!inCat(f)) continue;
+      const key = f.src === 'usda' ? f.n : foodKey(f);
+      if (seen.has(key)) continue;
+      if (f.src === 'log') seen.add(f.n);
+      seen.add(key);
+      pool.push(f);
     }
-    return list;
+    const run = (test) => {
+      const hits = [];
+      for (const f of pool) { const m = test(textOf(f)); if (m) hits.push([rate(f, toks, words) + m * 200, f]); }
+      return hits.sort((a, b) => b[0] - a[0]).map((x) => x[1]);
+    };
+    const hasWord = (s, alts) => alts.some((a) => s.includes(' ' + a));
+    let list = run((s) => (toks.every((a) => hasWord(s, a)) ? 1 : 0));
+    if (list.length) return { list, exact: true };
+    // nothing has every word: show the closest foods instead
+    list = run((s) => toks.filter((a) => hasWord(s, a)).length);
+    return { list: list.slice(0, 40), exact: false };
+  }
+  function rate(f, toks, words) {
+    const s = textOf(f);
+    let r = f.src === 'log' ? 90 + Math.min(40, f.score * 4) : f.src === 'mine' ? 90 : f.src === 'common' ? 60 : f.rank < 5000 ? 12 : 0;
+    if (toks[0].some((a) => s.startsWith(' ' + a))) r += 40;
+    toks.forEach((alts, i) => { if (alts.some((a) => s.includes(' ' + a + ' ') || s.includes(' ' + a + 's ')) || s.includes(' ' + words[i] + ' ')) r += 15; });
+    return r - s.length * 0.6;
   }
 
   function foodRow(f) {
-    return `<button type="button" class="res" data-key="${esc(foodKey(f))}">
+    const i = shown.push(f) - 1;
+    const q = f.lastQ && f.lastQ !== 1 ? f.lastQ : 1;
+    return `<div class="res" data-i="${i}"><button type="button" class="res-main">
       <span class="res-name">${esc(f.n)}${f.custom ? ' <span class="tag">mine</span>' : ''}</span>
-      <span class="res-unit">${esc(f.u)}</span>
-      <span class="res-k">${fmtK(f.k)} <small>kcal</small></span></button>`;
+      <span class="res-unit">${esc(q !== 1 ? amount(q, f.u) : f.u)}</span>
+      <span class="res-k">${fmtK(f.k * q)} <small>kcal</small></span></button>
+      <button type="button" class="res-add" aria-label="Add ${esc(f.n)}"><svg viewBox="0 0 24 24"><path class="plus" d="M12 5v14M5 12h14"/><path class="tick" d="M5 13l4 4L19 7"/></svg></button></div>`;
   }
 
   function renderResults() {
     const q = $('#foodSearch').value.trim();
-    const foods = allFoods();
+    $('#searchClear').classList.toggle('hidden', !q);
+    shown = [];
+    const often = eatenOften();
     let html = '';
     if (!q && curCat === 'All') {
-      const rec = state.recent.map((k) => foods.find((f) => foodKey(f) === k)).filter(Boolean);
-      if (rec.length) html += '<div class="res-group">Recent</div>' + rec.map(foodRow).join('');
-      html += '<div class="res-group">All foods</div>';
+      if (often.length) html += '<div class="res-group">Eaten often</div>' + often.slice(0, 15).map(foodRow).join('');
+      html += '<div class="res-group">Common foods</div>' + BASE_FOODS.slice(0, shownLimit).map(foodRow).join('');
+      if (BASE_FOODS.length > shownLimit) html += '<button type="button" class="more" data-more>Show more</button>';
+      $('#foodResults').innerHTML = html;
+      return;
     }
-    const list = searchFoods(q);
-    html += list.length ? list.map(foodRow).join('')
-      : `<div class="empty">No match for "${esc(q)}".<br>Try a simpler word, or use <b>Quick add</b> / <b>New food</b>.</div>`;
+    const { list, exact } = searchFoods(q, often);
+    if (list.length) {
+      if (!exact) html += '<div class="res-group">Closest matches</div>';
+      html += list.slice(0, shownLimit).map(foodRow).join('');
+      if (list.length > shownLimit) html += `<button type="button" class="more" data-more>Show more (${fmtK(list.length - shownLimit)} left)</button>`;
+    }
+    if (q) {
+      html += `<div class="not-found"><p>${list.length ? 'Not what you ate?' : `No match for "${esc(q)}".`}</p>
+        <button type="button" class="btn ghost small" data-openmode="quick">Enter calories</button>
+        <button type="button" class="btn ghost small" data-openmode="custom">Save as my food</button></div>`;
+    }
     $('#foodResults').innerHTML = html;
   }
 
   function openPortion(food, qty, editId) {
-    sel = { food, editId: editId || null };
+    const units = unitsFor(food);
+    sel = { food: units.find((x) => x.u === food.u) || food, units, editId: editId || null };
     $('#pName').textContent = food.n;
-    $('#pUnit').textContent = `per ${food.u}: ${fmtK(food.k)} kcal`;
     $('#pQty').value = qty || 1;
     $('#pAdd').textContent = editId ? 'Update' : 'Add';
     $('#portion').classList.remove('hidden');
+    $('#pUnits').scrollLeft = 0;
     updatePortion();
   }
   function closePortion() {
@@ -388,6 +548,9 @@
   function updatePortion() {
     if (!sel) return;
     const q = getQty(), f = sel.food;
+    $('#pUnit').textContent = `${fmtK(f.k)} kcal per ${f.u}`;
+    $('#pUnits').classList.toggle('hidden', sel.units.length < 2);
+    $('#pUnits').innerHTML = sel.units.length < 2 ? '' : sel.units.map((x, i) => `<button type="button" data-u="${i}" class="${x.u === f.u ? 'active' : ''}">${esc(x.u)}</button>`).join('');
     $('#pTotals').innerHTML = `<b>${fmtK(f.k * q)} <small>kcal</small></b>P ${fmtG((f.p || 0) * q)} · C ${fmtG((f.c || 0) * q)} · F ${fmtG((f.f || 0) * q)} g`;
     $$('.qchips button').forEach((b) => b.classList.toggle('active', +b.dataset.set === q));
   }
@@ -399,21 +562,38 @@
     renderFood();
   }
 
+  // log a food from the picker, with undo
+  function logFood(food, q) {
+    addEntry(food, q, $('#addMeal').value);
+    const day = curDate, id = dayItems(day)[dayItems(day).length - 1].id;
+    bumpRecent(food);
+    save();
+    renderAdded();
+    toast(`Added ${food.n}`, () => {
+      state.days[day] = dayItems(day).filter((i) => i.id !== id);
+      if (!state.days[day].length) delete state.days[day];
+      save(); renderFood(); renderAdded();
+    });
+  }
+  // running total of the meal being filled in, shown at the top of the picker
+  function renderAdded() {
+    const its = dayItems(curDate).filter((i) => i.meal === $('#addMeal').value);
+    $('#addedInfo').textContent = its.length ? `${its.length} item${its.length > 1 ? 's' : ''}, ${fmtK(totals(its).k)} kcal` : 'Nothing added yet';
+  }
+
   function commitPortion() {
     if (!sel) return;
     const q = getQty();
     if (!q) { toast('Enter an amount'); return; }
     if (sel.editId) {
       const it = dayItems(curDate).find((i) => i.id === sel.editId);
-      if (it) { it.q = q; it.meal = $('#addMeal').value; save(); renderFood(); }
+      const { u, k, p, c, f } = sel.food;
+      if (it) { Object.assign(it, { u, q, k, p: p || 0, c: c || 0, f: f || 0, meal: $('#addMeal').value }); save(); renderFood(); }
       dlg.close();
       toast('Updated');
       return;
     }
-    addEntry(sel.food, q, $('#addMeal').value);
-    bumpRecent(sel.food);
-    save();
-    toast(`Added ${fmtQ(q)} × ${sel.food.n}`);
+    logFood(sel.food, q);
     closePortion();
     $('#foodSearch').value = '';
     renderResults();
@@ -427,10 +607,7 @@
     $('#addTitle').firstChild.textContent = 'Edit in ';
     setMode('search');
     $('#addModes').classList.add('hidden');
-    $('#foodSearch').value = it.n;
-    curCat = 'All';
-    renderChips();
-    renderResults();
+    dlg.classList.add('editing');
     openPortion(it, it.q, id);
     dlg.showModal();
   }
@@ -959,7 +1136,7 @@
     const daysOfData = Object.keys(state.days).length + Object.keys(state.weights).length;
     if (backupHandle && !backupOk) text = 'Automatic backup is paused. Reconnect the backup file.';
     else if (!(backupHandle && backupOk) && daysOfData >= 3) {
-      if (!meta.lastBackup) text = 'Your data is only inside this app. Save a backup file so you never lose it.';
+      if (!meta.lastBackup) text = 'Your data is only on this phone. Save a backup file.';
       else if (Date.now() - meta.lastBackup > 7 * 86400000) text = `Last backup was ${agoText(meta.lastBackup)}. Save a fresh one.`;
     }
     $('#backupNudgeText').textContent = text;
@@ -1020,7 +1197,13 @@
   // Events
   // =====================================================================
   function bind() {
-    $$('.tabs button').forEach((b) => b.addEventListener('click', () => showTab(b.dataset.tab)));
+    $$('.tabs [data-tab]').forEach((b) => b.addEventListener('click', () => showTab(b.dataset.tab)));
+    $('#navAdd').addEventListener('click', () => {
+      if (curTab !== 'food') { curDate = today(); showTab('food'); }
+      openAdd();
+    });
+    $('#week').addEventListener('click', (e) => { const b = e.target.closest('[data-day]'); if (b) setDate(b.dataset.day); });
+    $('#addMeal').addEventListener('change', renderAdded);
     document.addEventListener('click', (e) => {
       const g = e.target.closest('[data-goto]');
       if (g) showTab(g.dataset.goto);
@@ -1046,9 +1229,30 @@
       if (add) return openAdd(add.dataset.add);
       const del = e.target.closest('[data-del]');
       if (del) {
-        state.days[curDate] = dayItems(curDate).filter((i) => i.id !== del.dataset.del);
-        if (!state.days[curDate].length) delete state.days[curDate];
-        save(); renderFood(); toast('Removed');
+        const day = curDate, before = dayItems(day);
+        state.days[day] = before.filter((i) => i.id !== del.dataset.del);
+        if (!state.days[day].length) delete state.days[day];
+        save(); renderFood();
+        toast('Removed', () => {
+          const gone = before.find((i) => i.id === del.dataset.del);
+          state.days[day] = dayItems(day).concat([gone]);
+          save(); renderFood();
+        });
+        return;
+      }
+      const rep = e.target.closest('[data-repeat]');
+      if (rep) {
+        const day = curDate, m = lastMeal(rep.dataset.repeat);
+        if (!m) return;
+        const copies = m.its.map((i) => Object.assign({}, i, { id: uid() }));
+        const ids = copies.map((i) => i.id);
+        state.days[day] = dayItems(day).concat(copies);
+        save(); renderFood();
+        toast(`Added ${copies.length} item${copies.length > 1 ? 's' : ''}`, () => {
+          state.days[day] = dayItems(day).filter((i) => !ids.includes(i.id));
+          if (!state.days[day].length) delete state.days[day];
+          save(); renderFood();
+        });
         return;
       }
       const ed = e.target.closest('[data-edit]');
@@ -1074,24 +1278,39 @@
       const first = $('#mode-' + b.dataset.mode + ' input');
       if (first && !isTouch()) first.focus();
     }));
-    $('#foodSearch').addEventListener('input', () => { closePortion(); renderResults(); });
+    $('#foodSearch').addEventListener('input', () => { closePortion(); shownLimit = PAGE; renderResults(); $('#foodResults').scrollTop = 0; });
+    $('#searchClear').addEventListener('click', () => { $('#foodSearch').value = ''; closePortion(); shownLimit = PAGE; renderResults(); $('#foodSearch').focus(); });
+    $('#pUnits').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-u]');
+      if (b && sel) { sel.food = sel.units[+b.dataset.u]; updatePortion(); }
+    });
     $('#foodSearch').addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') { const first = $('#foodResults .res'); if (first) { e.preventDefault(); first.click(); } }
+      if (e.key === 'Enter') { const first = $('#foodResults .res-main'); if (first) { e.preventDefault(); first.click(); } }
     });
     $('#catChips').addEventListener('click', (e) => {
       const b = e.target.closest('[data-cat]');
       if (!b) return;
       curCat = b.dataset.cat;
-      renderChips(); closePortion(); renderResults();
+      shownLimit = PAGE;
+      renderChips(); closePortion(); renderResults(); $('#foodResults').scrollTop = 0;
     });
     $('#foodResults').addEventListener('click', (e) => {
+      if (e.target.closest('[data-more]')) { shownLimit += PAGE; renderResults(); return; }
+      const mode = e.target.closest('[data-openmode]');
+      if (mode) {
+        const q = $('#foodSearch').value.trim();
+        setMode(mode.dataset.openmode);
+        $(mode.dataset.openmode === 'quick' ? '#qName' : '#cName').value = q;
+        return;
+      }
       const b = e.target.closest('.res');
       if (!b) return;
-      const food = allFoods().find((f) => foodKey(f) === b.dataset.key);
+      const food = shown[+b.dataset.i];
       if (!food) return;
+      if (e.target.closest('.res-add')) { logFood(food, food.lastQ || 1); b.classList.add('done'); return; }
       $$('.res.sel').forEach((x) => x.classList.remove('sel'));
       b.classList.add('sel');
-      openPortion(food, 1);
+      openPortion(food, food.lastQ || 1);
       if (isTouch()) $('#foodSearch').blur(); else setTimeout(() => { $('#pQty').select(); }, 0);
     });
     $('#pCancel').addEventListener('click', closePortion);
@@ -1204,4 +1423,5 @@
   showTab(state.profile ? 'food' : 'settings');
   initBackup();
   initPlatform();
+  loadFoods();
 })();

@@ -14,7 +14,7 @@
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" type="image/png" href="icons/icon-192.png">
   <link rel="apple-touch-icon" href="icons/icon-180.png">
-  <link rel="stylesheet" href="css/styles.css">
+  <link rel="stylesheet" href="css/styles.css?v=2">
 </head>
 <body>
   <main>
@@ -32,6 +32,7 @@
           <svg viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg>
         </button>
       </header>
+      <div id="week" class="week" aria-label="Last 7 days"></div>
       <div class="center-row"><button id="todayBtn" class="pill hidden">Back to today</button></div>
 
       <div id="setupBanner" class="banner hidden">
@@ -59,12 +60,13 @@
             <div id="ringLabel" class="ring-label">kcal left</div>
           </div>
         </div>
-        <div class="sum-stats">
-          <div><strong id="sTarget">—</strong><span>Target</span></div>
-          <div><strong id="sEaten">0</strong><span>Eaten</span></div>
-          <div><strong id="sRem">—</strong><span id="sRemLabel">Remaining</span></div>
+        <div class="hero-side">
+          <div class="sum-stats">
+            <div><span>Eaten</span><strong id="sEaten">0</strong></div>
+            <div><span>Target</span><strong id="sTarget">—</strong></div>
+          </div>
+          <div id="macros" class="macros"></div>
         </div>
-        <div id="macros" class="macros"></div>
       </div>
 
       <div class="card weight-quick">
@@ -225,6 +227,12 @@
       </div>
 
       <div class="card">
+        <h3>About the food list</h3>
+        <p class="muted small">Food values come from USDA FoodData Central (public domain). They are averages, so expect
+          real meals to differ by 10–20%. For packaged food, the label is more exact.</p>
+      </div>
+
+      <div class="card">
         <h3>Danger zone</h3>
         <button type="button" id="resetBtn" class="btn danger">Delete all data</button>
       </div>
@@ -241,6 +249,7 @@
       <svg viewBox="0 0 24 24"><path d="M3 17l6-6 4 4 8-8M15 7h6v6"/></svg>
       <span>Weight</span>
     </button>
+    <button id="navAdd" class="nav-add" aria-label="Add food"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
     <button data-tab="history">
       <svg viewBox="0 0 24 24"><path d="M5 20V11M12 20V4M19 20v-6"/></svg>
       <span>History</span>
@@ -255,7 +264,10 @@
   <dialog id="addDlg" class="sheet full">
     <div class="dlg" tabindex="-1" autofocus>
       <div class="dlg-head">
-        <h2 id="addTitle">Add to <select id="addMeal"></select></h2>
+        <div>
+          <h2 id="addTitle">Add to <select id="addMeal" aria-label="Meal"></select></h2>
+          <p id="addedInfo" class="muted small"></p>
+        </div>
         <button class="icon-btn" data-close aria-label="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
       </div>
       <div class="seg full" id="addModes">
@@ -265,7 +277,11 @@
       </div>
 
       <div id="mode-search" class="mode">
-        <input id="foodSearch" type="search" placeholder="Search chicken, rice, pizza…" autocomplete="off" enterkeyhint="search">
+        <div class="search">
+          <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>
+          <input id="foodSearch" type="search" placeholder="Search 9,900 foods and brands" aria-label="Search foods" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="search">
+          <button type="button" id="searchClear" class="hidden" aria-label="Clear search"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+        </div>
         <div class="chips" id="catChips"></div>
         <div id="foodResults" class="results"></div>
       </div>
@@ -302,6 +318,7 @@
           <div><strong id="pName"></strong><div id="pUnit" class="muted small"></div></div>
           <button class="icon-btn small" id="pCancel" aria-label="Cancel"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
         </div>
+        <div id="pUnits" class="chips units" aria-label="Portion size"></div>
         <div class="qty-row">
           <div class="stepper">
             <button type="button" data-step="-0.25" aria-label="Less">&minus;</button>
@@ -355,7 +372,7 @@
 
   <script src="vendor/chart.umd.js"></script>
   <script src="vendor/chartjs-adapter-date-fns.bundle.min.js"></script>
-  <script src="js/foods.js"></script>
-  <script src="js/app.js"></script>
+  <script src="js/foods.js?v=2"></script>
+  <script src="js/app.js?v=2"></script>
 </body>
 </html>
